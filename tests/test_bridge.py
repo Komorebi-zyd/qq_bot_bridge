@@ -312,8 +312,8 @@ def test_session_restart_namespace(tmp_path,monkeypatch):
     store.db.close()
 
 
-def test_quote_serialization_and_bot_prefilter(tmp_path,monkeypatch):
-    from bridge.sdk import OfficialBackend, EventParser
+def test_quote_serialization(tmp_path):
+    from bridge.sdk import OfficialBackend
     store=Store(Settings(data=tmp_path,token=TOKEN))
     backend=OfficialBackend(store)
     raw={'id':'quote','timestamp':iso(),'author':{'user_openid':'u'},'message_type':103,
@@ -323,11 +323,36 @@ def test_quote_serialization_and_bot_prefilter(tmp_path,monkeypatch):
     msg=store.messages(0,10)['items'][0]
     assert msg['msg_elements'][0]['attachments'][0]['filename']=='voice.ogg'
     assert msg['message_reference']=={'message_id':'ref'}
-    def forbidden(*args): pytest.fail('bot payload parsed')
-    monkeypatch.setattr(EventParser,'parse',forbidden)
-    asyncio.run(backend.on_message('C2C_MESSAGE_CREATE',{**raw,'id':'bot','author':{'bot':True}}))
-    assert len(store.messages(0,10)['items'])==1 and store.last_error is None
     store.db.close()
+
+
+@pytest.mark.parametrize('event_type', ['GROUP_MESSAGE_CREATE', 'GROUP_AT_MESSAGE_CREATE', 'C2C_MESSAGE_CREATE'])
+def test_gateway_archives_all_senders_including_self(tmp_path, event_type):
+    from types import SimpleNamespace
+    from bridge.sdk import BridgeWebSocket, OfficialBackend
+
+    store = Store(Settings(data=tmp_path, token=TOKEN))
+    backend = OfficialBackend(store)
+    noop = lambda: None
+    backend.api = SimpleNamespace(ensure_token_sync=noop, clear_token=noop, get_gateway_url_sync=noop)
+    ws = BridgeWebSocket(backend.callbacks())
+    backend.api = None  # Test the receive path without a group-info lookup.
+    ws._dispatch_to_main = lambda coro: asyncio.run(coro)
+    try:
+        ws._handle_dispatch('READY', {'session_id':'fixture', 'user':{'id':'own-id', 'user_openid':'own-openid'}})
+        assert backend.connected
+        for sender, bot in [('human', False), ('other-bot', True), ('own-id', True), ('own-openid', None)]:
+            author = {'id':sender, 'member_openid':sender, 'user_openid':sender}
+            if bot is not None:
+                author['bot'] = bot
+            ws._handle_dispatch(event_type, {'id':sender, 'group_openid':'g', 'timestamp':iso(),
+                                               'author':author, 'content':'hello'})
+        messages = store.messages(0, 10)['items']
+        assert [(msg['user_id'], msg['sender'].get('bot')) for msg in messages] == [
+            ('human', False), ('other-bot', True), ('own-id', True), ('own-openid', None)]
+        assert store.last_error is None
+    finally:
+        store.db.close()
 
 
 @pytest.mark.parametrize('legacy_flag',[None,'false'])

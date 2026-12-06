@@ -228,7 +228,7 @@ BRIDGE_ALLOWED_HOSTS=你的域名
 
 ### 群消息接收
 
-在 QQ 侧为目标群的机器人选好消息接收模式。开启「接收所有消息」后，桥会保存 QQ 推送的群成员消息（`GROUP_MESSAGE_CREATE`），也照常处理 `GROUP_AT_MESSAGE_CREATE`。部署新版后，以群里一条新发的未 @ 机器人消息验证；旧版丢弃的事件不包含在归档里。此前的 `BRIDGE_GROUP_FULL_MESSAGES` 环境变量已不再使用。
+在 QQ 侧为目标群的机器人选好消息接收模式。开启「接收所有消息」后，桥会保存 QQ 推送的 `GROUP_MESSAGE_CREATE`，也照常处理 `GROUP_AT_MESSAGE_CREATE`。桥按 QQ 实际推送归档，普通成员和机器人发言走同一接收路径；QQ 标记的机器人发言在精简结果中显示 `from.bot: true`。部署新版后，以群里一条新发的未 @ 机器人消息验证；旧版丢弃的事件不包含在归档里。此前的 `BRIDGE_GROUP_FULL_MESSAGES` 环境变量已不再使用。
 
 ### 远程数据库 / Render
 

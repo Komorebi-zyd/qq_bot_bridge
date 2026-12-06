@@ -105,7 +105,6 @@ class OfficialBackend:
         self.app_id = os.getenv('QQBOT_APP_ID','')
         self.session = store.get_session(self.app_id)
         self.last_seen = time.monotonic()
-        self.bot_ids = set()
         self._inbound_tasks = set()
         self._session_tasks = set()
         self._background_tasks = set()
@@ -121,7 +120,7 @@ class OfficialBackend:
             self._inbound_tasks.discard(task)
 
     async def _observe_message(self, event_type, raw):
-        if not isinstance(raw, dict) or (raw.get('author') or {}).get('bot'):
+        if not isinstance(raw, dict):
             return
         if event_type == 'GROUP_MESSAGE_CREATE':
             from qqbot_agent_sdk.dto import parse_message
@@ -129,7 +128,8 @@ class OfficialBackend:
             event = parse_full(event_type, msg, msg.content.strip(), raw)
         else:
             event = EventParser.parse(event_type,raw)
-        if event is None or not event.message_id or event.user_id in self.bot_ids:
+        # Archive delivered messages regardless of sender; bot is metadata.
+        if event is None or not event.message_id:
             return
         attachments = []
         for att in event.attachments or []:
@@ -215,12 +215,6 @@ class OfficialBackend:
                 break
         await self._store_call(self.store.set_group_info, chat_id, info or {'unavailable': True})
 
-    def ready(self, ready):
-        user = getattr(ready,'user',None)
-        if user:
-            self.bot_ids.update(str(v) for v in (getattr(user,'id',''),getattr(user,'user_openid','')) if v)
-        self.online()
-
     def online(self):
         self.connected, self.reconnecting = True, False
         self.last_seen = time.monotonic()
@@ -273,7 +267,7 @@ class OfficialBackend:
             get_session=lambda:self.session,set_session=self.session_set,
             set_heartbeat_interval=lambda value:None,clear_token=self.api.clear_token,
             fail_pending=lambda reason:None,get_gateway_url=self.api.get_gateway_url_sync,
-            on_interaction_event=self.on_interaction,on_ready=self.ready,
+            on_interaction_event=self.on_interaction,
             on_heartbeat_ack=lambda:setattr(self,'last_seen',time.monotonic()))
 
     async def run(self):

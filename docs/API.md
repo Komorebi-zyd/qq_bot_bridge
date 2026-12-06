@@ -38,7 +38,7 @@ lite 消息结构：
  "can_reply": true, "replies_left": 5, "reply_deadline": "2026-11-13T09:59:38+00:00"}
 ```
 
-- `from` 保留 `id`、`name`、`role`。头像由 `qq_get_info` 按需返回，`full` 原有头像字段和消息附件 URL 保留。
+- `from` 保留 `id`、`name`、`role`；平台标记为机器人时附带 `bot: true`。头像由 `qq_get_info` 按需返回，`full` 原有头像字段和消息附件 URL 保留。
 - 不再返回 `message_id`（回复用 `seq`）、`received_at`、`event_type`、`name_source`、`username_source` 等内部字段。
 - 空值字段不输出；`acked` 仅在已确认时出现。
 - 同一会话的 `scene`/`chat_id` 提升为响应级 `chat`，不再逐条重复。

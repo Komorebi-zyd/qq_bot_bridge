@@ -127,6 +127,8 @@ def lean_sender(record):
         out['name'] = name
     if role:
         out['role'] = role
+    if snapshot.get('bot', profile.get('bot')) is True:
+        out['bot'] = True
     return out
 
 

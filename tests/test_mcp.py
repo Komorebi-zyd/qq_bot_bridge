@@ -239,10 +239,17 @@ def test_official_client_full_parity(tmp_path, monkeypatch):
                         ws._handle_dispatch('GROUP_MESSAGE_CREATE', {'id':'group-profile', 'group_openid':'group',
                             'content':'hello group', 'timestamp':iso(), 'author':{'member_openid':'member',
                             'username':'Member', 'avatar':'https://cdn.example/member.png'}})
+                        ws._handle_dispatch('GROUP_MESSAGE_CREATE', {'id':'group-bot', 'group_openid':'group',
+                            'content':'hello from a bot', 'timestamp':iso(), 'author':{'member_openid':'other-bot',
+                            'username':'Other bot', 'bot':True}})
                         await asyncio.gather(*events)
                         await backend.close()
                         group_messages = await call('qq_get_session_messages', {'scene':'group', 'chat_id':'group'})
-                        assert [item['text'] for item in group_messages['items']] == ['hello group']
+                        by_sender = {item['from']['id']:item for item in group_messages['items']}
+                        assert by_sender['member']['text'] == 'hello group'
+                        assert 'bot' not in by_sender['member']['from']
+                        assert by_sender['other-bot']['text'] == 'hello from a bot'
+                        assert by_sender['other-bot']['from']['bot'] is True
                         store.set_group_info('group', {'group_name':'Book club', 'group_member_num':12})
                         group_info = await call('qq_get_info', {'scene':'group', 'chat_id':'group'})
                         assert group_info['name'] == 'Book club' and 'avatar' not in group_info
