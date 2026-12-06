@@ -12,15 +12,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from bridge.core import Settings, iso
-from bridge.mcp_server import MAX_INLINE_MEDIA, create_combined_app
-
-def stable(value):
-    if isinstance(value, dict):
-        return {k: stable(v) for k, v in value.items() if k != 'reply_remaining_seconds'}
-    if isinstance(value, list):
-        return [stable(v) for v in value]
-    return value
-
+from bridge.mcp_server import create_combined_app
 
 TOKEN = 'offline-test-token-0123456789'
 AUTH = {'Authorization': 'Bearer ' + TOKEN}
@@ -52,7 +44,7 @@ def make_app(tmp_path, monkeypatch, host='testserver'):
     monkeypatch.setenv('BRIDGE_ALLOWED_HOSTS', host)
     monkeypatch.setenv('BRIDGE_ALLOWED_ORIGINS', 'https://agent.example')
     fake = Fake()
-    app = create_combined_app(Settings(data=tmp_path, token=TOKEN, send_interval=0), fake)
+    app = create_combined_app(Settings(data=tmp_path, token=TOKEN), fake)
     return app, fake
 
 
@@ -79,7 +71,7 @@ def test_limits_hosts_slashes(tmp_path, monkeypatch):
             r = client.get(path, headers={'Accept': 'text/event-stream'}, follow_redirects=False)
             assert r.status_code == 405  # stateless GET deliberately unsupported
             assert 'location' not in r.headers
-        assert client.post('/mcp', content='{}', headers={'Content-Length': str(22*1024*1024)}).status_code == 413
+        assert client.post('/mcp', content='{}', headers={'Content-Length': str(21*1024*1024+1)}).status_code == 413
         body = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
             'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 'test', 'version': '1'}}}
         headers = {'Accept': 'application/json, text/event-stream', 'Host': 'evil.example'}
@@ -149,10 +141,12 @@ def test_official_client_full_parity(tmp_path, monkeypatch):
                         assert first['attachments'][0]['kind'] == 'image'
                         assert first['attachments'][0]['url'] == attachment['url']
                         assert 'message_id' not in first and 'sender_profile' not in first
-                        assert 'reply_remaining_seconds' not in first
+                        retired_reply_fields = {'can_reply', 'replies_remaining', 'reply_deadline', 'reply_remaining_seconds'}
+                        assert retired_reply_fields.isdisjoint(first)
                         assert 'avatar' not in first['from']
                         full = (await http.get(
                             f'http://{host}/v1/messages?limit=1&scene=c2c&chat_id=user&detail=full')).json()['items'][0]
+                        assert retired_reply_fields.isdisjoint(full)
                         assert full['sender_profile']['avatar'] == 'https://cdn.example/avatar.png'
                         info = await call('qq_get_info', {'scene': 'c2c', 'chat_id': 'user'})
                         assert info == (await http.get(f'http://{host}/v1/info?scene=c2c&chat_id=user')).json()
@@ -161,8 +155,11 @@ def test_official_client_full_parity(tmp_path, monkeypatch):
                         assert await call('qq_get_session_messages', {'scene': 'c2c', 'chat_id': 'user'}) == messages
                         assert (await call('qq_list_sessions'))['items'][0]['id'] == 'user'
                         assert (await call('qq_ack_message', {'seq': seq}))['acked']
-                        uploaded = await call('qq_upload_media', {'filename': 'tiny.png', 'content_base64': base64.b64encode(b'fake-image').decode()})
-                        assert uploaded['size'] == 10
+                        data = b'x' * (4 * 1024 * 1024 + 1)
+                        uploaded = await call('qq_upload_media', {'filename': 'large.bin',
+                            'content_base64': base64.b64encode(data).decode()})
+                        assert uploaded['size'] == len(data)
+                        assert (app.state.store.media_dir / uploaded['media_id']).read_bytes() == data
                         send = dict(idempotency_key='mcp-turn', text='reply', reply_to=seq,
                             media_id=uploaded['media_id'], media_kind='image')
                         assert (await call('qq_send_message', send))['key'] == 'mcp-turn'
@@ -180,8 +177,10 @@ def test_official_client_full_parity(tmp_path, monkeypatch):
 
                         caps = await call('qq_get_capabilities')
                         assert caps == (await http.get(f'http://{host}/v1/capabilities?detail=lite')).json()
-                        assert set(caps['scenes']) <= {'c2c','group'}
-                        assert caps['limits']['file_mb'] == 20.0
+                        assert caps['reply_policy'] == 'qq'
+                        assert caps['scenes'] == {scene: {'media': ['image', 'video', 'voice', 'file']}
+                                                  for scene in ('c2c', 'group')}
+                        assert caps['limits'] == {'request_mb': 21.0, 'media_storage_mb': 256.0}
                         assert await call('qq_get_profiles', {'scene': 'c2c', 'chat_id': 'user'}) == (await http.get(f'http://{host}/v1/profiles?scene=c2c&chat_id=user&limit=20&offset=0')).json()
                         history = await call('qq_get_session_history', {'scene': 'c2c', 'chat_id': 'user'})
                         assert history == (await http.get(
@@ -262,7 +261,6 @@ def test_official_client_full_parity(tmp_path, monkeypatch):
                             ('qq_send_message', {'idempotency_key': 'empty', 'reply_to': seq, 'text': '   '}),
                             ('qq_upload_media', {'filename': 'x', 'content_base64': 'invalid!'}),
                             ('qq_upload_media', {'filename': 'x', 'content_base64': ''}),
-                            ('qq_upload_media', {'filename': 'x', 'content_base64': base64.b64encode(b'x' * (MAX_INLINE_MEDIA + 1)).decode()}),
                         ]
                         for name, args in invalid:
                             result = await session.call_tool(name, args)

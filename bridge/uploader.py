@@ -9,11 +9,18 @@ Two reasons this lives outside the SDK helper:
   cannot fetch a URL, which needs the download path anyway.
 """
 import asyncio
-import tempfile
+from contextlib import asynccontextmanager
+import ipaddress
 from pathlib import Path
+import socket
+import tempfile
+from urllib.parse import urljoin, urlsplit
 
+import httpx
 from qqbot_agent_sdk.constants import API_BASE
 from qqbot_agent_sdk.media_loader import MediaUploader
+
+from .media_url import UNSAFE_URL_CHARS, validate_media_url
 
 UPLOAD_REASONS = {
     850018: 'robot or group is muted',
@@ -84,30 +91,142 @@ async def upload_by_url(api, http, scene, chat_id, url, file_type, file_name=Non
     return await _post(api, http, scene, chat_id, body)
 
 
-async def download_media(http, url, max_bytes, timeout=60):
-    """Fetch the media locally for the documented fallback path."""
-    async with http.stream('GET', url, follow_redirects=True, timeout=timeout) as response:
-        response.raise_for_status()
-        declared = response.headers.get('content-length')
-        if declared and declared.isdigit() and int(declared) > max_bytes:
-            raise ValueError('media larger than the configured limit')
-        buffer = bytearray()
-        async for chunk in response.aiter_bytes(CHUNK):
-            buffer.extend(chunk)
-            if len(buffer) > max_bytes:
-                raise ValueError('media larger than the configured limit')
-    if not buffer:
-        raise ValueError('empty media body')
-    return bytes(buffer)
+MAX_REDIRECTS = 5
+_REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
+_IPV6_GLOBAL_UNICAST = ipaddress.IPv6Network('2000::/3')
+_IPV6_SPECIAL = ipaddress.IPv6Network('2001::/23')
 
 
-async def upload_local_copy(api, http, scene, chat_id, data, file_type, file_name):
-    """Chunked upload of bytes we downloaded ourselves."""
-    handle = tempfile.NamedTemporaryFile(delete=False, suffix=Path(file_name or 'media').suffix[:20])
+class _DownloadError(ValueError):
+    """Only fixed, safe messages from the fallback downloader."""
+
+
+def _is_public(address):
+    if not address.is_global or address.is_multicast or address.is_reserved:
+        return False
+    if isinstance(address, ipaddress.IPv6Address):
+        # Exclude scoped and transition addresses (including IPv4-mapped and
+        # well-known NAT64 addresses), even on Python versions reporting global.
+        return (address.scope_id is None and address in _IPV6_GLOBAL_UNICAST
+                and address not in _IPV6_SPECIAL and address.sixtofour is None)
+    return True
+
+
+async def _resolve_public_ip(host, port, timeout):
     try:
-        handle.write(data)
-        handle.close()
-        uploader = MediaUploader(api, http, log_tag='QQBridge')
-        return await uploader.upload(scene, chat_id, handle.name, file_type, file_name)
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # Resolve once per hop, and refuse any answer set containing non-public
+        # addresses. Never let the HTTP transport resolve the original host again.
+        answers = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP), timeout)
+        addresses = [ipaddress.ip_address(answer[4][0]) for answer in answers]
+        if any((answer[0] == socket.AF_INET6 and answer[4][3]) for answer in answers):
+            raise _DownloadError('media destination must be public')
+    else:
+        addresses = [address]
+    if not addresses or not all(map(_is_public, addresses)):
+        raise _DownloadError('media destination must be public')
+    return str(addresses[0])
+
+
+async def _write_chunk(file, chunk):
+    # A cancelled await does not stop a thread that's already writing. Join it
+    # before the file can be closed, removed, or another download admitted.
+    task = asyncio.create_task(asyncio.to_thread(file.write, chunk))
+    try:
+        if await asyncio.shield(task) != len(chunk):
+            raise _DownloadError('incomplete media disk write')
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            task.exception()
+        raise
+
+
+async def _download_to_file(file, url, remaining_bytes, allowed_hosts, timeout):
+    # Never use the QQ client: no proxies, credentials, or connections can carry
+    # over to these requests. Disable keep-alive so two hostnames sharing an IP
+    # can't accidentally reuse a connection established under another TLS name.
+    async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=timeout,
+                                 limits=httpx.Limits(max_keepalive_connections=0)) as http:
+        for hop in range(MAX_REDIRECTS + 1):
+            try:
+                host = validate_media_url(url, allowed_hosts)
+            except ValueError as exc:
+                raise _DownloadError(str(exc)) from None
+            logical = httpx.URL(url)
+            port = urlsplit(url).port
+            if port == 0 or logical.raw_host.decode('ascii') != host:
+                raise _DownloadError('invalid media destination')
+            if port is None:
+                port = 443 if logical.scheme == 'https' else 80
+            ip = await _resolve_public_ip(host, port, timeout)
+            http.cookies.clear()  # Redirects do not carry cookies between origins.
+            async with http.stream(
+                'GET', logical.copy_with(host=ip),
+                headers={'Host': logical.netloc.decode('ascii'), 'Accept-Encoding': 'identity'},
+                extensions={'sni_hostname': host},
+            ) as response:
+                if response.status_code in _REDIRECT_CODES:
+                    if hop == MAX_REDIRECTS:
+                        raise _DownloadError('too many media redirects')
+                    location = response.headers.get('location')
+                    if not location or UNSAFE_URL_CHARS.search(location):
+                        raise _DownloadError('invalid media redirect')
+                    url = urljoin(url, location)
+                    continue
+                if not response.is_success:
+                    raise _DownloadError('media server returned an error')
+                # Avoid automatic decompression (and unbounded allocation before
+                # the disk budget can be enforced). The request asks for identity.
+                if response.headers.get('content-encoding', 'identity').lower() != 'identity':
+                    raise _DownloadError('unsupported media content encoding')
+                declared = response.headers.get('content-length')
+                if declared is not None and int(declared) > remaining_bytes:
+                    raise _DownloadError('media exceeds the available disk budget')
+                size = 0
+                async for chunk in response.aiter_raw(CHUNK):
+                    size += len(chunk)
+                    if size > remaining_bytes:
+                        raise _DownloadError('media exceeds the available disk budget')
+                    await _write_chunk(file, chunk)
+                if not size:
+                    raise _DownloadError('empty media body')
+                return
+
+
+@asynccontextmanager
+async def download_media(url, media_dir, remaining_bytes, *, allowed_hosts=None, timeout=60):
+    """Yield a staged Path; caller holds the shared disk admission lock throughout."""
+    if remaining_bytes <= 0:
+        raise _DownloadError('media disk budget exhausted')
+    path = None
+    try:
+        try:
+            # Counted by media_usage, but not a cache ID or a REST upload .part.
+            with tempfile.NamedTemporaryFile(dir=media_dir, prefix='.url-fallback-',
+                                             suffix='.tmp', buffering=0, delete=False) as file:
+                path = Path(file.name)
+                await _download_to_file(file, url, remaining_bytes, allowed_hosts, timeout)
+        except _DownloadError:
+            raise
+        except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError):
+            # Transport and parser exceptions may include the signed URL or path.
+            raise ValueError('could not download the media') from None
+        yield path
     finally:
-        Path(handle.name).unlink(missing_ok=True)
+        if path is not None:
+            path.unlink(missing_ok=True)
+
+
+async def upload_local_copy(api, http, scene, chat_id, path, file_type, file_name):
+    """Upload an already staged file through the SDK's chunked path."""
+    uploader = MediaUploader(api, http, log_tag='QQBridge')
+    return await uploader.upload(scene, chat_id, str(path), file_type, file_name)

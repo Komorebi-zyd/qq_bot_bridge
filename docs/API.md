@@ -9,7 +9,7 @@
 | 工具 | 用途 | REST |
 |---|---|---|
 | qq_status | QQ 状态、队列、最近诊断 | GET /v1/status |
-| qq_get_capabilities | 功能、上传限额、回复规则、主动配置 | GET /v1/capabilities |
+| qq_get_capabilities | 场景、媒体类型、服务容量、主动配置 | GET /v1/capabilities |
 | qq_get_messages | 游标获取收到的消息 | GET /v1/messages |
 | qq_ack_message | 标记处理 | POST /v1/messages/{seq}/ack |
 | qq_list_sessions | 会话资料与主动联系状态 | GET /v1/sessions |
@@ -34,15 +34,14 @@ lite 消息结构：
 {"seq": 9, "text": "hi",
  "from": {"id": "...", "name": "Komorebi", "role": "owner"},
  "at": "2026-11-13T17:54:38+08:00",
- "attachments": [{"kind": "image", "filename": "a.jpg", "url": "https://...", "size": 184616}],
- "can_reply": true, "replies_left": 5, "reply_deadline": "2026-11-13T09:59:38+00:00"}
+ "attachments": [{"kind": "image", "filename": "a.jpg", "url": "https://...", "size": 184616}]}
 ```
 
 - `from` 保留 `id`、`name`、`role`；平台标记为机器人时附带 `bot: true`。头像由 `qq_get_info` 按需返回，`full` 原有头像字段和消息附件 URL 保留。
 - 不再返回 `message_id`（回复用 `seq`）、`received_at`、`event_type`、`name_source`、`username_source` 等内部字段。
 - 空值字段不输出；`acked` 仅在已确认时出现。
 - 同一会话的 `scene`/`chat_id` 提升为响应级 `chat`，不再逐条重复。
-- 用 `reply_deadline` 判断时效，不再返回每次调用都变化的秒级倒计时，响应可稳定比较。
+- 回复使用 `seq`，是否在有效期和额度内由 QQ 在发送时判定。
 - `qq_get_send_result` 精简为 `key/status/stage/msg_seq/error/codes`；`qq_get_capabilities` 只列可用场景。
 
 头像 URL 长 127 字符时，200 条都带头像的消息仅链接就少 25,400 字符；紧凑 JSON 连同字段名和标点共少 27,800 字符。
@@ -58,7 +57,7 @@ lite 消息结构：
 - `asr_text`、引用元素、mentions 等可用数据。
 - `sender`：消息当时的发言人资料快照。
 - `sender_profile`：服务端最新缓存资料。
-- `reply_deadline`、`reply_remaining_seconds`、`replies_remaining`、`can_reply`、`proactive_allowed`。
+- `proactive_allowed`：桥侧主动发送排除项的判断，QQ 的实际许可由发送结果反映。
 
 倒计时与剩余次数是动态值，前后两次请求可能不同。昵称来源保留为 official_event，缺失值为 null/未知；稳定成员 ID 用于区分同名。OpenID 与 QQ 号各自有独立语义，QQ 号不通过标识符推算。
 
@@ -109,11 +108,19 @@ lite 消息结构：
 
 - idempotency_key 必填：标识同一次发送动作，最多128字符。
 - 被动回复填 reply_to；主动发送填 scene、chat_id。
-- text 最多2000字符，可纯文字、纯媒体或媒体附文字。
-- 媒体来源二选一：media_url（公网HTTPS文件直链）或 media_id（上传结果），同时指定 media_kind=image/voice/video/file。
+- `text` 用于纯文字或媒体附文字，内容和长度由 QQ 判定。
+- 媒体来源二选一：media_url（HTTP／HTTPS 文件直链）或 media_id（上传结果），同时指定 media_kind=image/voice/video/file。
 - filename 为可选文件名元数据。
 - quote_to 或 quote_key 用于 QQ 引用框，分别指定收到的消息 seq 或已发送动作 key。
 - Markdown 用于 C2C/group 文字。媒体一次一份，C2C/group 支持。
+
+### 从群消息转私聊回复
+
+```json
+{"idempotency_key":"group-to-private-42","reply_to":42,"scene":"c2c","chat_id":"发送者的私聊 OpenID","text":"私聊回复你刚才说的事。"}
+```
+
+桥使用原群消息的 `msg_id`，跨场景沿用原消息的 `msg_seq` 序列。`chat_id` 使用私聊用户 OpenID；QQ 会核验其是否是原发送者并与机器人互为好友。此用法是被动回复，与主动发私聊、在 QQ 显示引用框分别处理。
 
 ### QQ 引用消息
 
@@ -145,7 +152,7 @@ lite 消息结构：
 {"idempotency_key":"quote-own-v1","scene":"group","chat_id":"群OpenID","quote_key":"之前成功发送的key","text":"补充我刚才的回答。"}
 ```
 
-- `reply_to`：使用哪条收到的消息的被动回复额度与路由。
+- `reply_to`：指定用于被动回复的原消息。
 - `quote_to`：在 QQ 显示引用框，引用某条收到的消息（填入站 seq）。
 - `quote_key`：在 QQ 显示引用框，引用机器人成功发送的消息（填该动作 key）。
 - 两个引用参数选其一。当前在 C2C/group 支持文字、Markdown 和媒体的引用发送。
@@ -155,13 +162,11 @@ lite 消息结构：
 
 ### URL
 
-桥校验 HTTPS 地址和公网 DNS，在提交及上传前检查，通过官方 MediaUploader URL 路径让 QQ 平台下载转存，再发送 msg_type=7。参数 `srv_send_msg=false` 保持上传与发送独立。`BRIDGE_MEDIA_URL_HOSTS` 可进一步限定精确媒体域名。链接可能过期或平台无法访问，应查看阶段与平台结果。桥不提供本地下载/任意请求代理。
+桥把 HTTP／HTTPS 媒体链接交给 QQ 下载转存，再发送 `msg_type=7`。`srv_send_msg=false` 保持上传与发送独立。`BRIDGE_MEDIA_URL_HOSTS` 可配置媒体来源域名。回退时桥从公网流式下载暂存，网络安全检查只在桥自行下载的路径执行。
 
 ### 上传
 
-HTTP `POST /v1/media` multipart file，返回 media_id/size/expires_at；默认文件20MiB，总请求21MiB，总保留256MiB、TTL24h。
-
-MCP `qq_upload_media(filename,content_base64)` 标准Base64，解码最多4MiB。较大本地文件用HTTP multipart；已有直链直接使用 media_url。
+HTTP `POST /v1/media` multipart 文件，返回 `media_id`、`size`、`expires_at`；MCP `qq_upload_media(filename,content_base64)` 使用标准 Base64。两者共用请求体上限（默认 21 MiB）与本地存储容量（默认 256 MiB），本地上传默认保留 24 小时。Base64 扩张和 multipart 包装都计入请求体；已有直链可直接用 `media_url`。
 
 ### 主动联系
 
@@ -189,9 +194,9 @@ MCP `qq_upload_media(filename,content_base64)` 标准Base64，解码最多4MiB�
 
 ## 回复规则与兼容
 
-默认C2C3600秒/4次，群300秒/5次；频道/频道私信300秒，桥端预留次数上限5。平台实际规则可能收紧。可用BRIDGE_REPLY_WINDOW_<SCENE>、BRIDGE_MAX_REPLIES_<SCENE>配置；旧统一BRIDGE_MAX_REPLIES_PER_MESSAGE可收紧全部场景。能力接口返回生效值。每条原消息使用持久化预留msg_seq，重启保留。
+`reply_policy: "qq"` 表示 QQ 决定回复时效、次数、发送频率和内容长度。每条原消息的 `msg_seq` 持久化递增，用于区分发送，不代表已消耗或剩余平台额度。消息结果不再提供桥侧推算的 `can_reply`、`reply_deadline` 或剩余次数。
 
-默认采用精确会话授权，媒体URL校验独立于Host/Origin；`BRIDGE_ALLOWED_HOSTS` / `BRIDGE_ALLOWED_ORIGINS` 用于MCP传输域名校验。403/409/413/422对应权限、冲突/时效、大小、参数问题。收到的文字与附件由宿主按用户授权使用；桥凭据通过私密配置传递。
+`BRIDGE_ALLOWED_HOSTS` / `BRIDGE_ALLOWED_ORIGINS` 用于 MCP 传输域名校验，媒体 URL 独立处理。403/409/413/422 对应权限、冲突、容量、参数问题。收到的文字与附件由宿主按用户授权使用；桥凭据通过私密配置传递。
 
 ## 数据库存储
 

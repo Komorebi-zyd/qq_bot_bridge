@@ -37,7 +37,7 @@ def pg_url():
 
 
 def owned_store(path,url):
-    store=Store(Settings(data=path,token=TOKEN,database_url=url,send_interval=0))
+    store=Store(Settings(data=path,token=TOKEN,database_url=url))
     owner=DatabaseOwner(store.db)
     assert owner.try_acquire()
     store.initialize()
@@ -137,8 +137,8 @@ def test_postgres_transaction_rollback_then_reuse(tmp_path,pg_url):
 
 def test_render_overlap_standby_and_handoff(tmp_path,pg_url):
     first_fake,second_fake=Fake(),Fake()
-    cfg1=Settings(data=tmp_path/'first',token=TOKEN,database_url=pg_url,send_interval=0)
-    cfg2=Settings(data=tmp_path/'second',token=TOKEN,database_url=pg_url,send_interval=0)
+    cfg1=Settings(data=tmp_path/'first',token=TOKEN,database_url=pg_url)
+    cfg2=Settings(data=tmp_path/'second',token=TOKEN,database_url=pg_url)
     first=create_app(cfg1,first_fake)
     second=create_app(cfg2,second_fake)
     with TestClient(second,headers=AUTH) as replacement:
@@ -157,7 +157,7 @@ def test_render_overlap_standby_and_handoff(tmp_path,pg_url):
         # first was the standby and closed; second remains owner.
         assert replacement.get('/v1/status').json()['storage']['active'] is True
     third_fake=Fake()
-    third=create_app(Settings(data=tmp_path/'third',token=TOKEN,database_url=pg_url,send_interval=0),third_fake)
+    third=create_app(Settings(data=tmp_path/'third',token=TOKEN,database_url=pg_url),third_fake)
     with TestClient(third,headers=AUTH) as fresh:
         wait_active(fresh)
         assert fresh.post('/v1/messages/send',json=body).status_code==202
@@ -170,8 +170,8 @@ def test_render_overlap_standby_and_handoff(tmp_path,pg_url):
 def test_live_standby_takes_over_after_old_container_exits(tmp_path,pg_url):
     from contextlib import ExitStack
     old_fake,new_fake=Fake(),Fake()
-    old=create_app(Settings(data=tmp_path/'old',token=TOKEN,database_url=pg_url,send_interval=0),old_fake)
-    new=create_app(Settings(data=tmp_path/'new',token=TOKEN,database_url=pg_url,send_interval=0),new_fake)
+    old=create_app(Settings(data=tmp_path/'old',token=TOKEN,database_url=pg_url),old_fake)
+    new=create_app(Settings(data=tmp_path/'new',token=TOKEN,database_url=pg_url),new_fake)
     old_stack=ExitStack()
     old_client=old_stack.enter_context(TestClient(old,headers=AUTH))
     try:
@@ -219,7 +219,7 @@ def test_recovery_marks_interrupted_send_unknown_only_after_ownership(tmp_path,p
 def test_real_connection_loss_reacquires_and_keeps_data(tmp_path,pg_url):
     import psycopg
     fake=Fake()
-    app=create_app(Settings(data=tmp_path,token=TOKEN,database_url=pg_url,send_interval=0),fake)
+    app=create_app(Settings(data=tmp_path,token=TOKEN,database_url=pg_url),fake)
     with TestClient(app,headers=AUTH) as client:
         wait_active(client)
         seq=app.state.store.observe(dict(message_id='before-disconnect',scene='c2c',chat_id='u',user_id='u',content='retained',timestamp=iso()))
@@ -239,7 +239,7 @@ def test_real_connection_loss_reacquires_and_keeps_data(tmp_path,pg_url):
 def test_enqueue_suspended_during_ownership_change_does_not_write(tmp_path,pg_url,monkeypatch):
     import bridge.core as core
     fake=Fake()
-    app=create_app(Settings(data=tmp_path,token=TOKEN,database_url=pg_url,send_interval=0),fake)
+    app=create_app(Settings(data=tmp_path,token=TOKEN,database_url=pg_url),fake)
     async def change_lease(url,hosts):
         # Model a request awaiting media validation while its lease is replaced.
         await app.state.store.call(app.state.database_owner.release)

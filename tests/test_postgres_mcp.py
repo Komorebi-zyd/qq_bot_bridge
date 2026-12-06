@@ -55,15 +55,6 @@ class FakeQQ:
         return {'id': 'fake-sent', 'ext_info': {'ref_idx': 'REFIDX_fake_sent'}}
 
 
-def same(value):
-    if isinstance(value, dict):
-        return {key: same(item) for key, item in value.items()
-                if key != 'reply_remaining_seconds'}
-    if isinstance(value, list):
-        return [same(item) for item in value]
-    return value
-
-
 async def wait_active(call):
     for _ in range(200):
         status = await call('qq_status')
@@ -91,7 +82,7 @@ def test_postgres_streamable_mcp_persists_across_app_restart(tmp_path, pg_url, m
             monkeypatch.setenv('BRIDGE_ALLOWED_HOSTS', host)
             monkeypatch.setenv('BRIDGE_ALLOWED_ORIGINS', 'http://agent.example')
             app = create_combined_app(Settings(data=data_dir, token=TOKEN,
-                                      database_url=pg_url, send_interval=0), fake)
+                                      database_url=pg_url), fake)
             server = uvicorn.Server(uvicorn.Config(app, log_level='error', access_log=False))
             task = asyncio.create_task(server.serve(sockets=[sock]))
             for _ in range(200):
@@ -122,8 +113,9 @@ def test_postgres_streamable_mcp_persists_across_app_restart(tmp_path, pg_url, m
 
                         status = await wait_active(call)
                         assert status['storage'] == {'backend': 'postgresql', 'active': True}
-                        assert same(status) == same((await http.get(f'http://{host}/v1/status')).json())
+                        assert status == (await http.get(f'http://{host}/v1/status')).json()
                         caps = await call('qq_get_capabilities')
+                        assert caps['reply_policy'] == 'qq'
                         assert caps == (await http.get(f'http://{host}/v1/capabilities?detail=lite')).json()
 
                         seq = await app.state.store.call(app.state.store.observe, dict(
@@ -132,6 +124,8 @@ def test_postgres_streamable_mcp_persists_across_app_restart(tmp_path, pg_url, m
                             reference_index='REFIDX_postgres_inbound'))
                         messages = await call('qq_get_messages', {'scene': 'c2c', 'chat_id': 'user'})
                         assert messages['items'][0]['seq'] == seq
+                        assert {'can_reply', 'replies_remaining', 'reply_deadline',
+                                'reply_remaining_seconds'}.isdisjoint(messages['items'][0])
                         assert (await call('qq_ack_message', {'seq': seq}))['acked']
                         body = {'idempotency_key': 'postgres-mcp-send', 'reply_to': seq,
                                 'quote_to': seq, 'text': 'quoted answer'}

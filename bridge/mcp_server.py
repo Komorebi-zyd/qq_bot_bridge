@@ -16,7 +16,6 @@ from starlette.routing import Route
 
 from .core import create_app
 
-MAX_INLINE_MEDIA = 4 * 1024 * 1024
 Scene = Literal['c2c', 'group', 'guild', 'dm']
 MediaKind = Literal['image', 'voice', 'video', 'file']
 Detail = Literal['lite', 'full']
@@ -75,7 +74,7 @@ def attach_mcp(app):
     @mcp.tool(structured_output=False)
     async def qq_get_messages(after: int = 0, limit: int = 20, scene: Scene | None = None,
             chat_id: str | None = None, detail: Detail = 'lite') -> dict[str, Any]:
-        """按游标读取新消息，含发言人、正文、引用上下文、附件链接与回复状态。after 为上次 next_cursor。默认 lite，full 返回完整字段；头像按需用 qq_get_info 查询。"""
+        """按游标读取新消息，含发言人、正文、序号、引用上下文与附件链接。after 为上次 next_cursor。默认 lite，full 返回完整字段；头像按需用 qq_get_info 查询。"""
         params = {'after': after, 'limit': limit, 'detail': detail}
         params.update({k: v for k, v in {'scene': scene, 'chat_id': chat_id}.items() if v is not None})
         return await request('GET', '/v1/messages', params=params)
@@ -104,7 +103,7 @@ def attach_mcp(app):
             media_url: str | None = None, filename: str | None = None,
             detail: Detail = 'lite', quote_to: int | None = None,
             quote_key: str | None = None) -> dict[str, Any]:
-        """发送文字或富媒体。reply_to 使用原消息回复额度；quote_to 引用收到的消息，quote_key 引用自己发送的消息，在 QQ 展示引用框。主动联系填 scene/chat_id，媒体填 media_url 或 media_id。"""
+        """发送文字或富媒体。reply_to 指定原消息，时效与次数由 QQ 判定；群消息转私聊回复加 scene=c2c、chat_id=发送者的私聊 OpenID。quote_to / quote_key 用于 QQ 引用框，媒体填 media_url 或 media_id。"""
         return await request('POST', '/v1/messages/send', json=dict(idempotency_key=idempotency_key,
             text=text, reply_to=reply_to, scene=scene, chat_id=chat_id, media_id=media_id,
             media_kind=media_kind, markdown=markdown, media_url=media_url, filename=filename,
@@ -118,20 +117,16 @@ def attach_mcp(app):
 
     @mcp.tool(structured_output=False)
     async def qq_upload_media(filename: str, content_base64: str) -> dict[str, Any]:
-        """上传标准 Base64 编码的小文件（解码后最多 4MiB），返回可用于发送的 media_id。公网媒体直链可直接交给 qq_send_message。"""
-        if len(content_base64) > 4 * ((MAX_INLINE_MEDIA + 2) // 3):
-            raise ToolError('inline media exceeds 4MiB; use REST multipart upload')
+        """上传标准 Base64 文件并返回 media_id，请求体计入服务请求体上限。媒体直链可直接交给 qq_send_message。"""
         try:
             data = base64.b64decode(content_base64, validate=True)
         except (ValueError, binascii.Error):
             raise ToolError('invalid standard base64') from None
-        if len(data) > MAX_INLINE_MEDIA:
-            raise ToolError('inline media exceeds 4MiB; use REST multipart upload')
         return await request('POST', '/v1/media', files={'file': (filename, data, 'application/octet-stream')})
 
     @mcp.tool(structured_output=False)
     async def qq_get_capabilities(detail: Detail = 'lite') -> dict[str, Any]:
-        """查看可用场景、回复时限、媒体类型与上传限额。"""
+        """查看可用场景、QQ 回复判定方式、媒体类型与服务容量。"""
         return await request('GET', '/v1/capabilities', params={'detail': detail})
 
     @mcp.tool(structured_output=False)

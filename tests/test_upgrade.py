@@ -4,16 +4,18 @@ import json
 import socket
 import sqlite3
 import time
+from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from bridge.core import Settings, Store, create_app, iso, epoch
-from bridge.media_url import validate_media_url, validate_public_media_url
+from bridge.core import Settings, Store, create_app, iso
+from bridge.media_url import validate_media_url
 from test_bridge import Fake, TOKEN, AUTH, terminal, offline_only
 
 
 @pytest.mark.parametrize('url',[
-    'http://example.com/a','ftp://example.com/a','https://user:secret@example.com/a',
+    'ftp://example.com/a','https://user:secret@example.com/a',
     'https://example.com/a\n','not-a-url','','https://'])
 def test_url_syntax(url):
     with pytest.raises(ValueError) as error:
@@ -24,7 +26,7 @@ def test_url_syntax(url):
 
 @pytest.mark.parametrize('url',[
     'https://127.0.0.1/a','https://localhost/a','https://example.com:8443/a',
-    'https://169.254.169.254/a','https://[::1]/a'])
+    'http://example.com/a','https://169.254.169.254/a','https://[::1]/a'])
 def test_url_accepted_as_platform_requires(url):
     # The QQ platform fetches the media, so the bridge does not add its own
     # address filtering on top of the platform's rules.
@@ -38,24 +40,33 @@ def test_signed_cdn_url_and_allowlist():
     with pytest.raises(ValueError): validate_media_url(url,{'qq.com'})
 
 
-def test_config_defaults_and_empty(monkeypatch):
-    monkeypatch.setenv('BRIDGE_REPLY_WINDOW_C2C','  ')
-    monkeypatch.setenv('BRIDGE_MAX_REPLIES_PER_MESSAGE','')
-    monkeypatch.setenv('BRIDGE_SEND_INTERVAL_SECONDS',' ')
+def test_config_defaults_and_ignored_legacy_limits(monkeypatch):
+    for name in ('BRIDGE_MAX_REQUEST_BYTES','BRIDGE_MAX_MEDIA_BYTES','BRIDGE_MEDIA_TTL_SECONDS'):
+        monkeypatch.delenv(name,raising=False)
+    for scene in ('C2C','GROUP','GUILD','DM'):
+        monkeypatch.setenv(f'BRIDGE_REPLY_WINDOW_{scene}','obsolete-invalid')
+        monkeypatch.setenv(f'BRIDGE_MAX_REPLIES_{scene}','obsolete-invalid')
+    for name in ('BRIDGE_MAX_REPLIES_PER_MESSAGE','BRIDGE_SEND_INTERVAL_SECONDS','BRIDGE_MAX_FILE_BYTES'):
+        monkeypatch.setenv(name,'obsolete-invalid')
     monkeypatch.setenv('BRIDGE_PROACTIVE_SESSIONS',' c2c:known, ,group:g ')
+    monkeypatch.setenv('BRIDGE_PROACTIVE_DENY',' c2c:blocked, ')
+    monkeypatch.setenv('BRIDGE_MEDIA_URL_HOSTS',' CDN.QQ.COM, ')
     cfg=Settings()
-    assert cfg.windows==dict(c2c=3600,group=300,guild=300,dm=300)
-    assert cfg.reply_limits==dict(c2c=4,group=5,guild=5,dm=5)
+    for field in ('max_file','windows','send_interval','max_replies','reply_limits'):
+        assert not hasattr(cfg,field)
+    assert cfg.max_request==21*1024*1024
+    assert cfg.max_media==256*1024*1024
+    assert cfg.media_ttl==86400
     assert cfg.authorized=={'c2c:known','group:g'}
-    assert Settings(max_replies=1).reply_limits==dict.fromkeys(cfg.windows,1)
-    assert Settings(max_replies=100).reply_limits==cfg.reply_limits
-    monkeypatch.setenv('BRIDGE_MAX_FILE_BYTES','sensitive-invalid')
-    with pytest.raises(RuntimeError) as exc: Settings()
-    assert 'BRIDGE_MAX_FILE_BYTES' in str(exc.value) and 'sensitive-invalid' not in str(exc.value)
+    assert cfg.proactive_deny=={'c2c:blocked'}
+    assert cfg.media_url_hosts=={'cdn.qq.com'}
 
 
-def test_profiles_history_limits(tmp_path):
-    cfg=Settings(data=tmp_path,token=TOKEN,send_interval=0)
+RETIRED_REPLY_FIELDS={'can_reply','replies_remaining','reply_deadline','reply_remaining_seconds'}
+
+
+def test_profiles_history_and_qq_capabilities(tmp_path):
+    cfg=Settings(data=tmp_path,token=TOKEN,max_request=21*1024*1024,max_media=256*1024*1024,media_ttl=86400)
     app=create_app(cfg,Fake())
     with TestClient(app,headers=AUTH) as c:
         store=app.state.store
@@ -65,24 +76,29 @@ def test_profiles_history_limits(tmp_path):
         assert msg['sender']['username']=='first' and msg['sender_profile']['username']=='latest'
         assert msg['sender_profile']['qq_number'] is None and 'token' not in str(msg)
         assert msg['sender']['name_source']=='official_event'
-        assert msg['proactive_allowed'] and msg['replies_remaining']==4
+        assert msg['proactive_allowed'] and RETIRED_REPLY_FIELDS.isdisjoint(msg)
         assert c.get('/v1/profiles?scene=c2c&chat_id=u').json()['items'][0]['username']=='latest'
         assert c.get('/v1/profiles/c2c/u/u').json()['qq_number'] is None
         assert c.get('/v1/profiles/c2c/u/missing').status_code==404
-        for n in range(4):
+        for n in range(6):
             assert c.post('/v1/messages/send',json=dict(idempotency_key=str(n),reply_to=first,text='hello')).status_code==202
             assert terminal(c,str(n))['status']=='sent'
             assert c.get('/v1/sends/'+str(n)).json()['msg_seq']==n+1
-        assert c.post('/v1/messages/send',json=dict(idempotency_key='fifth',reply_to=first,text='x')).status_code==409
-        msg=c.get('/v1/messages').json()['items'][0]
-        assert not msg['can_reply'] and msg['replies_remaining']==0
         inbound=c.get('/v1/messages').json()
         assert len(inbound['items'])==2
         history=c.get('/v1/sessions/c2c/u/history').json()
-        assert [x['direction'] for x in history['items']]==['in','in','out','out','out','out']
+        assert [x['direction'] for x in history['items']]==['in','in']+['out']*6
         assert all(x['delivered'] and 'seq' not in x for x in history['items'][2:])
-        assert len(c.get('/v1/sessions/c2c/u/history?direction=out').json()['items'])==4
-        assert c.get('/v1/capabilities').json()['scenes']['c2c']['max_replies']==4
+        assert len(c.get('/v1/sessions/c2c/u/history?direction=out').json()['items'])==6
+        caps=c.get('/v1/capabilities').json()
+        assert caps['reply_policy']=='qq'
+        assert caps['limits']=={'max_request_bytes':21*1024*1024,'max_media_bytes':256*1024*1024,
+                                'media_ttl_seconds':86400}
+        assert set(caps['scenes'])=={'c2c','group','guild','dm'}
+        for scene,details in caps['scenes'].items():
+            rich=scene in ('c2c','group')
+            assert details=={'text':True,'markdown':rich,'media_kinds':['image','video','voice','file'] if rich else []}
+        assert set(caps['media_url']['schemes'])=={'http','https'}
         assert c.get('/v1/status').json()['proactive'] is True
 
 
@@ -99,7 +115,7 @@ def test_legacy_database_idempotent_migration(tmp_path):
     for _ in range(2):
         store=Store(cfg)
         assert store.message(42)['acked']
-        assert epoch(store.message(42)['reply_deadline'])==epoch(timestamp)+3600
+        assert RETIRED_REPLY_FIELDS.isdisjoint(store.message(42))
         assert store.reply_count(42)==1
         assert len(store.db.execute('PRAGMA table_info(sends)').fetchall())==8
         assert len(store.session_history('c2c','u',0,50,'all')['items'])==2
@@ -107,22 +123,29 @@ def test_legacy_database_idempotent_migration(tmp_path):
     app=create_app(cfg,Fake())
     with TestClient(app,headers=AUTH) as c:
         assert c.post('/v1/messages/send',json=body).status_code==202
-        assert c.get('/v1/messages?after=41').json()['items'][0]['seq']==42
+        assert c.post('/v1/messages/send',json=dict(idempotency_key='new-send',reply_to=42,text='new')).status_code==202
+        assert terminal(c,'new-send')['msg_seq']==2
+        for detail in ('full','lite'):
+            msg=c.get(f'/v1/messages?after=41&detail={detail}').json()['items'][0]
+            assert msg['seq']==42 and RETIRED_REPLY_FIELDS.isdisjoint(msg)
+            inbound=c.get(f'/v1/sessions/c2c/u/history?direction=in&detail={detail}').json()['items'][0]
+            assert inbound['seq']==42 and RETIRED_REPLY_FIELDS.isdisjoint(inbound)
 
 
 def test_url_enqueue_then_sdk_recheck_native_upload(tmp_path,monkeypatch):
     import bridge.core as core
     import bridge.sdk as sdk
-    from qqbot_agent_sdk.media_loader import MediaUploader
+    from bridge.media_url import validate_public_media_url as validate_url
     calls=[]
     async def validate(url,allowed):
-        calls.append(('validate',url)); return url
+        calls.append(('validate',url))
+        return await validate_url(url,allowed)
     monkeypatch.setattr(core,'validate_public_media_url',validate)
     monkeypatch.setattr(sdk,'validate_public_media_url',validate)
     async def upload(api,http,scene,chat,source,file_type,file_name=None):
         calls.append(('upload',source)); assert file_name=='x.png'; return 'token'
     monkeypatch.setattr(sdk,'upload_by_url',upload)
-    cfg=Settings(data=tmp_path,token=TOKEN,send_interval=0,authorized={'c2c:u'})
+    cfg=Settings(data=tmp_path,token=TOKEN,authorized={'c2c:u'},media_url_hosts={'cdn.qq.com'})
     store=Store(cfg); backend=sdk.OfficialBackend(store)
     backend.run=Fake().run; backend.connected=backend.api_ready=True
     class API:
@@ -131,7 +154,7 @@ def test_url_enqueue_then_sdk_recheck_native_upload(tmp_path,monkeypatch):
     backend.api=API()
     app=create_app(cfg,backend)
     with TestClient(app,headers=AUTH) as c:
-        body=dict(idempotency_key='url',scene='c2c',chat_id='u',media_url='https://cdn.qq.com/a?rkey=secret',media_kind='image',filename='x.png')
+        body=dict(idempotency_key='url',scene='c2c',chat_id='u',media_url='http://cdn.qq.com/a?rkey=secret',media_kind='image',filename='x.png')
         assert c.post('/v1/messages/send',json=body).status_code==202
         assert terminal(c,'url')['status']=='sent'
         assert [x[0] for x in calls]==['validate','validate','upload','send']
@@ -139,13 +162,16 @@ def test_url_enqueue_then_sdk_recheck_native_upload(tmp_path,monkeypatch):
         assert 'rkey' not in str(history)
         bad=c.post('/v1/messages/send',json={**body,'idempotency_key':'bad','media_url':'https://user:secret@cdn.qq.com/a'})
         assert bad.status_code==422 and 'secret' not in bad.text
+        blocked=c.post('/v1/messages/send',json={**body,'idempotency_key':'blocked','media_url':'http://other.example/a'})
+        assert blocked.status_code==422
+        assert [call for call in calls if call[0]=='upload']==[('upload',body['media_url'])]
     store.db.close()
 
 
 def test_upload_failure_is_definite_and_safe(tmp_path,monkeypatch):
     from bridge.sdk import OfficialBackend
     from qqbot_agent_sdk.media_loader import MediaUploader
-    cfg=Settings(data=tmp_path,token=TOKEN,send_interval=0,authorized={'c2c:u'})
+    cfg=Settings(data=tmp_path,token=TOKEN,authorized={'c2c:u'})
     store=Store(cfg); backend=OfficialBackend(store)
     backend.run=Fake().run; backend.connected=backend.api_ready=True
     async def upload(*args,**kw): raise RuntimeError('QQ Bot API error [500] code=123 secret signed-url')
@@ -162,7 +188,7 @@ def test_upload_failure_is_definite_and_safe(tmp_path,monkeypatch):
     store.db.close()
 
 
-def test_expired_queue_offline(tmp_path,monkeypatch):
+def test_old_reply_stays_queued_until_gateway_and_api_ready(tmp_path,monkeypatch):
     import bridge.core as core
     clock=[time.time()]
     monkeypatch.setattr(core.time,'time',lambda:clock[0])
@@ -170,10 +196,16 @@ def test_expired_queue_offline(tmp_path,monkeypatch):
     app=create_app(Settings(data=tmp_path,token=TOKEN),fake)
     with TestClient(app,headers=AUTH) as c:
         seq=app.state.store.observe(dict(message_id='x',scene='group',chat_id='g',timestamp=iso(clock[0])))
-        c.post('/v1/messages/send',json=dict(idempotency_key='expire',reply_to=seq,text='x'))
-        clock[0]+=301
-        assert terminal(c,'expire')['status']=='failed'
-        assert not fake.calls
+        assert c.post('/v1/messages/send',json=dict(idempotency_key='offline',reply_to=seq,text='x')).status_code==202
+        clock[0]+=86400
+        for connected,api_ready in ((False,True),(True,False)):
+            fake.connected,fake.api_ready=connected,api_ready
+            time.sleep(.2)  # Let the offline worker poll with only one gate open.
+            assert c.get('/v1/sends/offline').json()['status']=='queued'
+            assert fake.calls==[]
+        fake.connected=fake.api_ready=True
+        assert terminal(c,'offline')['status']=='sent'
+        assert [route for _,route in fake.calls]==[('group','g','x')]
 
 
 def test_real_sdk_native_url_upload_and_inbound_identity(tmp_path,monkeypatch):
@@ -206,7 +238,7 @@ def test_real_sdk_native_url_upload_and_inbound_identity(tmp_path,monkeypatch):
     assert 'secret' not in str(msg['mentions'])
     assert msg['attachments'][0]['width']==640 and msg['attachments'][0]['height']==480
     assert msg['asr_text']=='platform'
-    assert msg['replies_remaining']==5
+    assert RETIRED_REPLY_FIELDS.isdisjoint(msg)
     assert msg['proactive_allowed']
     store.db.close()
 
@@ -272,7 +304,7 @@ def test_legacy_history_interleaves_and_restarts(tmp_path):
 
 def _url_backend(tmp_path, monkeypatch, upload_impl):
     import bridge.sdk as sdk
-    cfg=Settings(data=tmp_path,token=TOKEN,send_interval=0,authorized={'c2c:u'})
+    cfg=Settings(data=tmp_path,token=TOKEN,authorized={'c2c:u'})
     store=Store(cfg); backend=sdk.OfficialBackend(store)
     backend.run=Fake().run; backend.connected=backend.api_ready=True
     async def validate(url,hosts): return url
@@ -313,10 +345,22 @@ def test_upload_falls_back_to_local_copy(tmp_path, monkeypatch):
         seen.append('url')
         raise UploadError(400, 850026)
     store, backend = _url_backend(tmp_path, monkeypatch, upload)
-    async def download(http,url,limit):
-        seen.append('download'); return b'media-bytes'
-    async def local(api,http,scene,chat,data,file_type,file_name):
-        seen.append('local'); assert data==b'media-bytes'; return 'local-token'
+    @asynccontextmanager
+    async def download(url,media_dir,remaining_bytes,*,allowed_hosts=None):
+        assert url=='https://cdn.qq.com/a.png'
+        assert media_dir==store.media_dir and remaining_bytes==store.cfg.max_media
+        path=media_dir/'.url-fallback-test.tmp'
+        path.write_bytes(b'media-bytes')
+        seen.append('download')
+        try:
+            yield path
+        finally:
+            path.unlink()
+    async def local(api,http,scene,chat,path,file_type,file_name):
+        assert (scene,chat,file_type)==('c2c','u',1)
+        assert isinstance(path,Path) and path.read_bytes()==b'media-bytes'
+        seen.append('local')
+        return 'local-token'
     monkeypatch.setattr(sdk,'download_media',download)
     monkeypatch.setattr(sdk,'upload_local_copy',local)
     app=create_app(store.cfg,backend)
@@ -325,6 +369,7 @@ def test_upload_falls_back_to_local_copy(tmp_path, monkeypatch):
             media_url='https://cdn.qq.com/a.png',media_kind='image'))
         assert terminal(c,'fallback')['status']=='sent'
         assert seen==['url','download','local']
+        assert list(store.media_dir.iterdir())==[]
     store.db.close()
 
 
@@ -334,8 +379,13 @@ def test_upload_reports_both_failures(tmp_path, monkeypatch):
     async def upload(*a, **k):
         raise UploadError(400, 850026)
     store, backend = _url_backend(tmp_path, monkeypatch, upload)
-    async def download(*a, **k):
-        raise ValueError('unreachable')
+    attempted=[]
+    @asynccontextmanager
+    async def download(url,media_dir,remaining_bytes,*,allowed_hosts=None):
+        attempted.append(url)
+        if url=='https://cdn.qq.com/a.png':
+            raise ValueError('unreachable')
+        yield None
     monkeypatch.setattr(sdk,'download_media',download)
     app=create_app(store.cfg,backend)
     with TestClient(app,headers=AUTH) as c:
@@ -419,7 +469,7 @@ def test_group_info_unavailable_is_cached(tmp_path):
 
 
 def test_sessions_include_group_info(tmp_path):
-    cfg=Settings(data=tmp_path,token=TOKEN,send_interval=0)
+    cfg=Settings(data=tmp_path,token=TOKEN)
     app=create_app(cfg,Fake())
     with TestClient(app,headers=AUTH) as c:
         store=app.state.store
@@ -448,7 +498,7 @@ def test_markup_normalisation(raw,mentions,expected):
 
 
 def test_lean_message_normalises_but_full_keeps_raw(tmp_path):
-    cfg=Settings(data=tmp_path,token=TOKEN,send_interval=0)
+    cfg=Settings(data=tmp_path,token=TOKEN)
     app=create_app(cfg,Fake())
     with TestClient(app,headers=AUTH) as c:
         store=app.state.store

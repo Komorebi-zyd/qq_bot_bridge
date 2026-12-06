@@ -13,7 +13,7 @@ from test_bridge import AUTH, TOKEN, Fake, offline_only, terminal
 
 @pytest.fixture
 def store(tmp_path):
-    instance = Store(Settings(data=tmp_path, token=TOKEN, send_interval=0))
+    instance = Store(Settings(data=tmp_path, token=TOKEN))
     yield instance
     instance.db.close()
 
@@ -172,7 +172,7 @@ def test_reference_migration_preserves_legacy_column_counts_and_payloads(store):
 def test_enqueue_idempotency_optional_none_compatibility(tmp_path, legacy):
     fake = Fake()
     fake.connected = fake.api_ready = False
-    app = create_app(Settings(data=tmp_path, token=TOKEN, send_interval=0), fake)
+    app = create_app(Settings(data=tmp_path, token=TOKEN), fake)
     with TestClient(app, headers=AUTH) as client:
         body = dict(idempotency_key='same', scene='c2c', chat_id='u', text='hello')
         assert client.post('/v1/messages/send', json=body).status_code == 202
@@ -193,7 +193,7 @@ def test_enqueue_idempotency_optional_none_compatibility(tmp_path, legacy):
 def test_enqueue_validation_history_and_revalidation(tmp_path):
     fake = Fake()
     fake.connected = fake.api_ready = False
-    app = create_app(Settings(data=tmp_path, token=TOKEN, send_interval=0), fake)
+    app = create_app(Settings(data=tmp_path, token=TOKEN), fake)
     with TestClient(app, headers=AUTH) as client:
         store = app.state.store
         seq = incoming(store, reference_index='ref')
@@ -208,6 +208,8 @@ def test_enqueue_validation_history_and_revalidation(tmp_path):
         item.pop('reference_index')
         with store.db:
             store.db.execute('UPDATE messages SET payload=? WHERE seq=?', (json.dumps(item), seq))
+        assert client.get('/v1/sends/quote').json()['status'] == 'queued'
+        fake.connected = fake.api_ready = True
         assert terminal(client, 'quote')['status'] == 'failed'
         assert fake.calls == []
         history = store.session_history('c2c', 'u', 0, 50, 'out')['items']

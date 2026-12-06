@@ -88,7 +88,7 @@ URL：https://你的域名/mcp
 | 工具 | 用途 |
 |---|---|
 | `qq_status` | 在线状态、队列深度、最近诊断 |
-| `qq_get_capabilities` | 可用场景、回复时限、媒体限额 |
+| `qq_get_capabilities` | 可用场景、媒体类型、服务容量 |
 | `qq_get_messages` | 游标拉新消息 |
 | `qq_ack_message` | 标记已处理 |
 | `qq_list_sessions` | 会话、群名、已观察到的发言人 |
@@ -99,7 +99,7 @@ URL：https://你的域名/mcp
 | `qq_get_info` | 按需查私聊对象、群成员或群资料，以及已缓存的头像 |
 | `qq_send_message` | 发文字 / URL 媒体 / 已上传文件 |
 | `qq_get_send_result` | 查询发送阶段与结果 |
-| `qq_upload_media` | 上传小文件换 media_id |
+| `qq_upload_media` | 上传 Base64 文件换 media_id |
 
 消息、会话等支持 `detail` 的工具默认返回 `lite`，需要原始字段时传 `detail=full`。
 
@@ -152,7 +152,7 @@ URL：https://你的域名/mcp
 }
 ```
 
-`reply_to` 选择被动回复额度，`quote_to` 在 QQ 显示原消息引用框。引用机器人自己发过的话时，使用 `quote_key` 填此前发送的动作 key。用户引用回复时，拉回来的 `quote` 包含被引用正文、作者和附件，Agent 可以接着上下文聊。
+`reply_to` 选择原消息，`quote_to` 在 QQ 显示原消息引用框。引用机器人自己发过的话时，使用 `quote_key` 填此前发送的动作 key。用户引用回复时，拉回来的 `quote` 包含被引用正文、作者和附件，Agent 可以接着上下文聊。
 
 **拉回来的消息长这样**
 
@@ -161,14 +161,11 @@ URL：https://你的域名/mcp
   "seq": 13,
   "text": "[表情:大怨种]",
   "from": { "id": "59F5…", "name": "蝉", "role": "member" },
-  "at": "2026-11-13T20:43:22+08:00",
-  "can_reply": true,
-  "replies_left": 5,
-  "reply_deadline": "2026-11-13T12:48:22+00:00"
+  "at": "2026-11-13T20:43:22+08:00"
 }
 ```
 
-Agent 拿到就能判断：谁说的、说了什么、还来不来得及回。图片等消息附件的链接仍在 `attachments`。
+Agent 可以读到谁说了什么，以及用于回复的消息编号。图片等消息附件的链接仍在 `attachments`。
 
 **按需查头像和资料**
 
@@ -184,13 +181,13 @@ Agent 拿到就能判断：谁说的、说了什么、还来不来得及回。�
 
 ## 几个刻意的设计
 
-**回复额度按平台规则记账。** 私聊 60 分钟 4 次、群聊 5 分钟 5 次。每次回复占一个持久化的 `msg_seq`，重启不丢，不会因为并发把额度算超。
+**回复时效与次数由 QQ 判定。** `reply_to` 指向源消息；桥持久化 `msg_seq` 用于区分每次发送，序号不是额度。群消息转私聊回复时，额外传 `scene: "c2c"` 和发送者的私聊 OpenID 作为 `chat_id`，由 QQ 验证发送者与好友关系。
 
 **发送是幂等的。** 一个业务动作一个 `idempotency_key`。超时了拿同一个 key 查结果，不会重复发。结果不确定时标 `unknown` 等你核实，不自动重发。
 
-**媒体走平台原生 URL 上传。** 模型只提交直链，QQ 服务器自己取文件。平台取不到（850026）时，桥下载一份走分片上传再试一次——官方文档推荐的做法。
+**媒体优先走平台原生 URL 上传。** `media_url` 接受 HTTP／HTTPS 直链。需要回退时，桥从公网流式下载到本地暂存，再分片上传。
 
-**精简消息与资料分开。** `from` 保留发言人 ID、昵称与角色，头像由 `qq_get_info` 按需返回。回复用 `seq`，时效看 `reply_deadline`。
+**精简消息与资料分开。** `from` 保留发言人 ID、昵称与角色，头像由 `qq_get_info` 按需返回。回复用 `seq`，发送结果通过 `qq_get_send_result` 查询。
 
 **MCP 结果不重复。** 关掉结构化镜像，一份 JSON 只出现一次。
 
@@ -223,8 +220,8 @@ BRIDGE_ALLOWED_HOSTS=你的域名
 | `BRIDGE_ALLOWED_ORIGINS` | 否 | 客户端发 `Origin` 头时需要匹配 |
 | `BRIDGE_PROACTIVE_DENY` | 否 | 主动发送黑名单，留空即全开 |
 | `BRIDGE_MEDIA_URL_HOSTS` | 否 | 限定媒体域名，留空即公网 |
-| `BRIDGE_REPLY_WINDOW_C2C` 等 | 否 | 分场景回复窗口，默认私聊 3600 秒、群 300 秒 |
-| `BRIDGE_MAX_REPLIES_C2C` 等 | 否 | 分场景回复次数，默认私聊 4 次、群 5 次 |
+| `BRIDGE_MAX_REQUEST_BYTES` | 否 | 桥请求体上限，默认 21 MiB；Base64 编码体积也计入 |
+| `BRIDGE_MAX_MEDIA_BYTES` | 否 | 桥本地媒体容量，默认 256 MiB，含回退暂存 |
 
 ### 群消息接收
 

@@ -39,8 +39,6 @@ def epoch(value):
 
 SCENES = ('c2c','group','guild','dm')
 Detail = Literal['lite','full']
-HARD_REPLIES = dict(c2c=4, group=5, guild=5, dm=5)
-DEFAULT_WINDOWS = dict(c2c=3600, group=300, guild=300, dm=300)
 
 
 def _reference_index(value):
@@ -91,11 +89,11 @@ def _send_reference_index(result):
     return None
 
 
-def env_number(name, default, cast=int):
+def env_number(name, default):
     raw = os.getenv(name, '').strip()
     try:
-        value = cast(raw) if raw else default
-        if value < 0 or (isinstance(value, float) and not __import__('math').isfinite(value)):
+        value = int(raw) if raw else default
+        if value < 0:
             raise ValueError
         return value
     except (ValueError, TypeError):
@@ -107,25 +105,12 @@ class Settings:
     data: Path = field(default_factory=lambda: Path(os.getenv('BRIDGE_DATA_DIR', '/data').strip() or '/data'))
     token: str = field(default_factory=lambda: os.getenv('BRIDGE_API_TOKEN', '').strip(), repr=False)
     database_url: str = field(default_factory=lambda: os.getenv('BRIDGE_DATABASE_URL', '').strip(), repr=False)
-    max_file: int = field(default_factory=lambda: env_number('BRIDGE_MAX_FILE_BYTES', 20*1024*1024))
     max_request: int = field(default_factory=lambda: env_number('BRIDGE_MAX_REQUEST_BYTES', 21*1024*1024))
     max_media: int = field(default_factory=lambda: env_number('BRIDGE_MAX_MEDIA_BYTES', 256*1024*1024))
     media_ttl: int = field(default_factory=lambda: env_number('BRIDGE_MEDIA_TTL_SECONDS', 86400))
-    windows: dict = field(default_factory=lambda: {s: env_number('BRIDGE_REPLY_WINDOW_'+s.upper(), DEFAULT_WINDOWS[s]) for s in SCENES})
     authorized: set = field(default_factory=lambda: {v.strip() for v in os.getenv('BRIDGE_PROACTIVE_SESSIONS','').split(',') if v.strip()})
     proactive_deny: set = field(default_factory=lambda: {v.strip() for v in os.getenv('BRIDGE_PROACTIVE_DENY','').split(',') if v.strip()})
     media_url_hosts: set = field(default_factory=lambda: {v.strip().lower() for v in os.getenv('BRIDGE_MEDIA_URL_HOSTS','').split(',') if v.strip()})
-    send_interval: float = field(default_factory=lambda: env_number('BRIDGE_SEND_INTERVAL_SECONDS', 1, float))
-    max_replies: int | None = field(default_factory=lambda: env_number('BRIDGE_MAX_REPLIES_PER_MESSAGE', None) if os.getenv('BRIDGE_MAX_REPLIES_PER_MESSAGE','').strip() else None)
-    reply_limits: dict = field(default_factory=lambda: {s: env_number('BRIDGE_MAX_REPLIES_'+s.upper(), HARD_REPLIES[s]) for s in SCENES})
-
-    def __post_init__(self):
-        for scene in SCENES:
-            self.windows[scene] = min(self.windows.get(scene, DEFAULT_WINDOWS[scene]), DEFAULT_WINDOWS[scene])
-            self.reply_limits[scene] = min(self.max_replies if self.max_replies is not None else self.reply_limits.get(scene,HARD_REPLIES[scene]), HARD_REPLIES[scene])
-        if any(v <= 0 for v in (*self.windows.values(), *self.reply_limits.values())):
-            raise RuntimeError('invalid BRIDGE_REPLY_WINDOW or BRIDGE_MAX_REPLIES limits')
-
 
 
 class TooLarge(Exception):
@@ -311,7 +296,7 @@ class Store:
             if body.get('reply_to'):
                 original = self.db.execute('SELECT scene,chat_id FROM messages WHERE seq=?',(body['reply_to'],)).fetchone()
                 if original:
-                    scene, chat = original
+                    scene, chat = (scene or original['scene'], chat or original['chat_id'])
             with self.db:
                 self.db.execute('INSERT INTO send_routes VALUES(?,?,?,?) ON CONFLICT(key) DO NOTHING',(row['key'],scene,chat,body.get('reply_to')))
                 ordinal = self.db.execute('SELECT COUNT(*) FROM send_routes WHERE reply_to=?',(body.get('reply_to'),)).fetchone()[0] if body.get('reply_to') else None
@@ -467,11 +452,7 @@ class Store:
 
     def observe(self, item):
         item = dict(item)
-        now = time.time()
-        item['received_at'] = iso(now)
-        ts = epoch(item.get('timestamp'))
-        window = self.cfg.windows[item['scene']]
-        item['reply_deadline'] = iso(min(ts+window, now+window)) if ts is not None and ts <= now+30 else None
+        item['received_at'] = iso()
         item['sender'] = self.identity(item.get('sender') or {}, item.get('user_id',''))
         item.setdefault('content', '')
         item.setdefault('attachments', [])
@@ -489,13 +470,10 @@ class Store:
             raise HTTPException(404, 'message not found')
         item = {**json.loads(row['payload']), 'seq':row['seq'], 'acked':bool(row['acked'])}
         item.setdefault('sender',self.identity({},item.get('user_id','')))
-        ts, received = epoch(item.get('timestamp')), epoch(item.get('received_at'))
-        deadline = min(ts, received if received is not None else ts) + self.cfg.windows[item['scene']] if ts is not None and ts <= (received if received is not None else time.time())+30 else None
-        remaining = max(0, deadline-time.time()) if deadline is not None else 0
-        quota = max(0,self.cfg.reply_limits[item['scene']]-self.reply_count(seq))
-        item.update(reply_deadline=iso(deadline) if deadline is not None else None,
-                    can_reply=remaining>0 and quota>0, reply_remaining_seconds=int(remaining),
-                    replies_remaining=quota, proactive_allowed=self.proactive(item['scene'],item['chat_id']),
+        # Old archives may contain a locally calculated deadline. QQ now decides
+        # reply eligibility, so do not advertise that stale estimate to clients.
+        item.pop('reply_deadline', None)
+        item.update(proactive_allowed=self.proactive(item['scene'],item['chat_id']),
                     sender_profile=self.profile(item['scene'],item['chat_id'],item.get('user_id','')))
         self.enrich_quote(item)
         return item
@@ -607,7 +585,7 @@ class SendRequest(BaseModel):
     quote_key: str | None = Field(default=None, min_length=1, max_length=128, pattern=r'^[A-Za-z0-9._:-]+$')
     scene: Literal['c2c','group','guild','dm'] | None = None
     chat_id: str | None = Field(default=None, min_length=1, max_length=256)
-    text: str = Field(default='', max_length=2000)
+    text: str = ''
     media_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     media_url: str | None = Field(default=None, max_length=8192)
     filename: str | None = Field(default=None, max_length=256)
@@ -689,12 +667,15 @@ def resolve_quote(store, body, scene, chat_id):
 def validate_route(store, body):
     if body.get('reply_to'):
         msg = store.message(body['reply_to'])
-        if body.get('scene') not in (None,msg['scene']) or body.get('chat_id') not in (None,msg['chat_id']):
-            raise HTTPException(409, 'reply route cannot be overridden')
-        deadline = epoch(msg.get('reply_deadline'))
-        if deadline is None or time.time() >= deadline:
-            raise HTTPException(409, 'reply expired or original timestamp unavailable')
         scene, chat_id = msg['scene'], msg['chat_id']
+        if scene == 'group' and body.get('scene') == 'c2c':
+            # QQ verifies that this C2C OpenID is the original sender and a friend.
+            # The group-member OpenID is not assumed to be the C2C OpenID.
+            scene, chat_id = 'c2c', body.get('chat_id')
+            if not chat_id:
+                raise HTTPException(422, 'chat_id (C2C OpenID of the sender) is required for a private reply to a group message')
+        elif body.get('scene') not in (None,scene) or body.get('chat_id') not in (None,chat_id):
+            raise HTTPException(409, 'reply route cannot be overridden')
         reply_id = msg['message_id']
     else:
         scene, chat_id, reply_id = body.get('scene'), body.get('chat_id'), None
@@ -719,7 +700,7 @@ def create_app(cfg=None, backend=None):
     cfg = cfg or Settings()
     if not cfg.token or len(cfg.token)<16:
         raise RuntimeError('BRIDGE_API_TOKEN must contain at least 16 characters')
-    if min(cfg.max_file,cfg.max_request,cfg.max_media,cfg.media_ttl)<=0 or cfg.send_interval<0 or any(v<=0 for v in cfg.windows.values()):
+    if min(cfg.max_request,cfg.max_media,cfg.media_ttl)<=0:
         raise RuntimeError('invalid bridge limits')
     store = Store(cfg)
     owner = DatabaseOwner(store.db)
@@ -738,12 +719,6 @@ def create_app(cfg=None, backend=None):
         require_database()
         if cleanup:
             store.cleanup()
-        # Expire queued routes even while the gateway is offline.
-        for queued in store.db.execute("SELECT key,payload FROM sends WHERE status='queued'").fetchall():
-            try:
-                validate_route(store, json.loads(queued['payload']))
-            except HTTPException:
-                fail_queued(queued['key'], 'queued route expired or unavailable')
         row = store.db.execute("SELECT * FROM sends WHERE status='queued' ORDER BY created_at,key LIMIT 1").fetchone()
         return (dict(row), getattr(store.db, 'generation', None)) if row else (None, None)
 
@@ -777,7 +752,7 @@ def create_app(cfg=None, backend=None):
             store.index_send(key)
 
     async def worker():
-        last_send = last_cleanup = 0.0
+        last_cleanup = 0.0
         while True:
             try:
                 cleanup = time.monotonic()-last_cleanup >= 30
@@ -787,8 +762,6 @@ def create_app(cfg=None, backend=None):
                 if row is None or not backend.api_ready or not backend.connected:
                     await asyncio.sleep(1 if store.remote else .1)
                     continue
-                # Revalidate and claim together after the asynchronous rate wait.
-                await asyncio.sleep(max(0, cfg.send_interval-(time.monotonic()-last_send)))
                 claimed = await store.call(claim_send, row, generation)
                 if claimed is None:
                     continue
@@ -796,7 +769,7 @@ def create_app(cfg=None, backend=None):
                 status, error, result, stage, details = 'unknown', None, None, None, None
                 try:
                     # Never retry a backend write, including uncertain outcomes.
-                    result = await asyncio.wait_for(backend.send(body, route), 60)
+                    result = await backend.send(body, route)
                     status = 'sent'
                 except StageFailure as exc:
                     store.report_error(exc.stage, exc)
@@ -811,7 +784,6 @@ def create_app(cfg=None, backend=None):
                 except Exception as exc:
                     store.report_error('send', exc)
                     error = 'send outcome uncertain; do not blindly resend'
-                last_send = time.monotonic()
                 await store.call(finish_send, row['key'], generation, status, error, result, stage, details)
             except asyncio.CancelledError:
                 raise
@@ -1017,13 +989,12 @@ def create_app(cfg=None, backend=None):
             require_database()
             caps = {'features':{'media_url':True,'profiles':True,'session_history':True,'manual_profile_alias':False,
                                 'platform_asr':True,'proactive':True,'quote_receive':True,'quote_send':True},
-                    'scenes':{scene:{'reply_window_seconds':cfg.windows[scene],'max_replies':cfg.reply_limits[scene],
-                                      'platform_max_replies':HARD_REPLIES[scene] if scene in ('c2c','group') else None,
-                                      'text':True,'markdown':scene in ('c2c','group'),
+                    'scenes':{scene:{'text':True,'markdown':scene in ('c2c','group'),
                                       'media_kinds':['image','video','voice','file'] if scene in ('c2c','group') else []} for scene in SCENES},
-                    'limits':{'max_file_bytes':cfg.max_file,'max_request_bytes':cfg.max_request,'max_media_bytes':cfg.max_media,'max_inline_media_bytes':4*1024*1024,'media_ttl_seconds':cfg.media_ttl},
+                    'reply_policy':'qq',
+                    'limits':{'max_request_bytes':cfg.max_request,'max_media_bytes':cfg.max_media,'media_ttl_seconds':cfg.media_ttl},
                     'proactive':True,'proactive_denied':sorted(cfg.proactive_deny),
-                    'media_url':{'https_only':True,'allowed_hosts':sorted(cfg.media_url_hosts),'platform_fetch':True},
+                    'media_url':{'schemes':['http','https'],'allowed_hosts':sorted(cfg.media_url_hosts),'platform_fetch':True},
                     'cursor_semantics':{'messages':'inbound_seq','session_history':'history_seq'}}
             return views.lean_capabilities(caps) if detail=='lite' else caps
         return await store.call(read)
@@ -1103,8 +1074,6 @@ def create_app(cfg=None, backend=None):
                 with part.open('xb') as target:
                     while chunk := await file.read(65536):
                         size += len(chunk)
-                        if size>cfg.max_file:
-                            raise HTTPException(413,'file too large')
                         if used+size>cfg.max_media:
                             raise HTTPException(413,'media storage limit reached')
                         target.write(chunk)
@@ -1168,12 +1137,10 @@ def create_app(cfg=None, backend=None):
                 existing = existing_record()
                 if existing is not None:
                     return existing
-                # Awaiting URL validation (or executor admission) can change the
-                # route, deadline, quota or ownership. Validate again atomically.
+                # Persist one sequence per send attempt so retries never reuse a
+                # msg_seq; QQ decides quotas and shares them across reply scenes.
                 route = validate_route(store, payload)
                 count = store.reply_count(body.reply_to) if body.reply_to else 0
-                if body.reply_to and count >= cfg.reply_limits[route[0]]:
-                    raise HTTPException(409, 'reply quota reserved or exhausted')
                 now = iso()
                 store.db.execute('INSERT INTO sends VALUES(?,?,?,?,?,?,?,?)',
                                  (body.idempotency_key, fp, encoded, 'queued', now, now, None, None))

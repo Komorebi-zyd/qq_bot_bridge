@@ -37,8 +37,9 @@ BRIDGE_ALLOWED_ORIGINS=https://qq-bridge.example.com,http://localhost:8080,http:
 
 - 群消息接收模式在 QQ 侧为目标群设置；桥通过 `GROUP_MESSAGE_CREATE` 和 `GROUP_AT_MESSAGE_CREATE` 归档 QQ 实际推送的消息，包含平台推送的机器人发言。
 - `BRIDGE_PROACTIVE_DENY=`：可选主动发送排除项，使用逗号分隔的 `scene:chat_id`。留空时主动发送由 QQ 侧权限决定。
-- `BRIDGE_MEDIA_URL_HOSTS=`：使用公网 HTTPS 媒体直链，可按需指定自有 CDN 域名。
-- `BRIDGE_MAX_MEDIA_BYTES=268435456`：云端上传文件总保留上限 256MiB。单文件默认 20MiB；代理层可能更严格。
+- `BRIDGE_MEDIA_URL_HOSTS=`：使用 HTTP／HTTPS 媒体直链，可按需指定自有 CDN 域名。
+- `BRIDGE_MAX_MEDIA_BYTES=268435456`：本地媒体存储容量 256 MiB，包含下载回退的暂存文件。
+- `BRIDGE_MAX_REQUEST_BYTES=22020096`：HTTP 请求体上限 21 MiB，包含 Base64 或 multipart 的编码开销。
 
 ## 检查与接入
 

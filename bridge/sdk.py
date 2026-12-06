@@ -393,7 +393,7 @@ class OfficialBackend:
         if not is_url:
             uploader = MediaUploader(self.api,self.http,log_tag='QQBridge')
             try:
-                return await asyncio.wait_for(uploader.upload(scene,chat_id,source,file_type,file_name=filename),30)
+                return await uploader.upload(scene,chat_id,source,file_type,file_name=filename)
             except Exception as exc:
                 raise StageFailure('upload',**safe_error_codes(exc)) from None
         try:
@@ -402,10 +402,17 @@ class OfficialBackend:
             if not exc.can_retry_locally:
                 raise StageFailure('upload',status_code=exc.status_code,bizcode=exc.bizcode,reason=exc.reason) from None
             first = exc
+        except Exception as exc:
+            raise StageFailure('upload',**safe_error_codes(exc)) from None
         try:
-            data = await download_media(self.http,source,self.store.cfg.max_file)
-            return await asyncio.wait_for(
-                upload_local_copy(self.api,self.http,scene,chat_id,data,file_type,filename or 'media'),120)
+            # Charge the transient download against the same aggregate budget
+            # as REST uploads until the chunked send completes and unlinks it.
+            async with self.store.upload_lock:
+                await self._store_call(self.store.cleanup)
+                used = await self._store_call(self.store.media_usage)
+                async with download_media(source, self.store.media_dir, self.store.cfg.max_media - used,
+                                          allowed_hosts=self.store.cfg.media_url_hosts) as path:
+                    return await upload_local_copy(self.api,self.http,scene,chat_id,path,file_type,filename or 'media')
         except Exception:
             reason = first.reason or 'QQ could not download the media URL'
             raise StageFailure('upload',status_code=first.status_code,bizcode=first.bizcode,

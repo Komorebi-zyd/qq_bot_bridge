@@ -1,7 +1,7 @@
 """Response projections.
 
 ``lite`` is what an agent needs to act: who spoke, what they said, which media
-to look at, and whether a reply is still possible. ``full`` keeps the raw
+to look at, and the message sequence for replies. ``full`` keeps the
 archive shape for debugging. Both are produced from the same stored record, so
 there is a single source of truth.
 """
@@ -207,10 +207,6 @@ def lean_message(record):
         out['quote'] = quote
     if record.get('acked'):
         out['acked'] = True
-    out['can_reply'] = bool(record.get('can_reply'))
-    out['replies_left'] = record.get('replies_remaining')
-    if record.get('reply_deadline'):
-        out['reply_deadline'] = record['reply_deadline']
     return out
 
 
@@ -297,15 +293,14 @@ def lean_capabilities(caps):
         # text-only edge cases and stay visible via detail=full.
         if not info.get('media_kinds'):
             continue
-        scenes[name] = {'reply_window': info['reply_window_seconds'],
-                        'replies': info['max_replies'],
-                        'media': info['media_kinds']}
+        scenes[name] = {'media': info['media_kinds']}
     limits = caps.get('limits') or {}
     out = {
         'scenes': scenes,
+        'reply_policy': caps.get('reply_policy'),
         'limits': {
-            'file_mb': round(limits.get('max_file_bytes', 0) / 1048576, 1),
-            'inline_mb': round(limits.get('max_inline_media_bytes', 0) / 1048576, 1),
+            'request_mb': round(limits.get('max_request_bytes', 0) / 1048576, 1),
+            'media_storage_mb': round(limits.get('max_media_bytes', 0) / 1048576, 1),
         },
     }
     media = caps.get('media_url') or {}
