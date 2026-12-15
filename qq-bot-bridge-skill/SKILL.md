@@ -3,7 +3,7 @@ name: qq-bot-bridge
 description: 在 WorkBuddy 沙箱中一键部署 QQ 官方机器人云桥（qq_bot_bridge），配置 AppID/Secret，并运行无人值守心跳，让 AI Agent 能在 QQ 里收发消息、自动回复。触发词：部署 QQ 机器人、QQ Bot 桥、QQ 心跳、让 AI 住进 QQ。
 allowed-tools: Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch, ViewImage, AskUserQuestion
 metadata:
-  version: 1.5.1
+  version: 1.5.2
   author: WorkBuddy 社区
   display_name: QQ 机器人云桥部署助手
   display_name_en: QQ Bot Bridge Deployer
@@ -161,6 +161,18 @@ QQ 机器人**默认只能收到 @它 的消息**，群里其他人平常聊天�
 
 1. **授权必须在 Muse 对话界面里完成**：部署过程中除了用户给 AppID 和 Secret，还需要用户在 Muse 的聊天界面里做授权操作——要等 Muse 通过 QQ 和用户交流成功，才算授权完成。之后 Muse 做别的任务需要授权时，**仍旧要进 Muse 的对话界面**去授（这是 Muse 的设计），在 QQ 里没法授权。
 2. **Muse 拿不到 QQ 发来的图片**：Muse 无法直接读取 QQ 消息里的图片，要提醒它**用浏览器打开图片链接**再查看。
+
+**Muse 的运行时架构：心跳 + hook 双轨**
+
+Muse 上不是只有心跳，是「hook 即时监控 + 8 分钟心跳兜底」两条腿：
+
+| 机制 | 频率 | 负责什么 |
+|---|---|---|
+| 心跳 | 8 分钟一次，一天约 180 次（在额度内，每轮都能真跑） | 兜底：桥自愈、主动开话、漏检补回 |
+| hook | 每 10 秒轻量检查一次 | 有相关新消息、桥断开、或到主动开话窗口，就立刻唤醒处理，不用等下一轮心跳；@别人、没点我的消息不会唤醒，省得抢答 |
+
+- **防断层**：唤醒时带上最近 30 条上下文；处理前先读人设和今昨两天的日记，再判断对谁说；处理完必记日记。
+- **防重复**：hook 和心跳都靠原子认领抢消息——谁先认领谁回，另一边看到为空就不再回。
 
 ## 回复纪律：先补上下文，再决定回不回（最容易翻车的地方）
 
