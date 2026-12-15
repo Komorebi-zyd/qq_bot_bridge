@@ -29,7 +29,7 @@ QQ 用户  ←→  QQ 开放平台  ←→  这个容器  ←→  你的 Agent
 3. **凭据只走本地 `.env`**：向用户要 AppID 和 AppSecret，确认后再写入；不要把 Secret 贴到群里或日志里。
 4. **把机器人拉进群后提醒用户授群权限**：在群聊里点开机器人，授予「主动发言」和「获群内全部消息」——默认只收得到 @ 它的消息，不授的话群里其他聊天你一条都看不见。
 5. **值守的心跳提示词**：`qq-bot-bridge-skill/references/heartbeat-prompt.md`（补上下文、日记记忆、主动开口都在里面）。
-6. **在 Muse 里部署**：授权要进 Muse 的对话界面完成（等 Muse 通过 QQ 和用户交流成功才算完），之后要授权也得回 Muse 界面，QQ 里授不了；Muse 读不到 QQ 发来的图片，要用浏览器打开链接看。Muse 的运行时是「hook 每 10 秒即时监控 + 8 分钟心跳兜底」，靠原子认领防重复、唤醒带 30 条上下文并读今昨两天日记防断层——细节见 `SKILL.md` 的 Muse 一节。
+6. **在 Muse 里部署**：授权要进 Muse 的对话界面完成（等 Muse 通过 QQ 和用户交流成功才算完），之后要授权也得回 Muse 界面，QQ 里授不了；Muse 读不到 QQ 发来的图片，要用浏览器打开链接看。Muse 的运行时是「hook 每 20 秒查新消息 + cron 每 10 分钟兜底」，会话按 skill 流程走但加合并锁（一轮结束才能开下一轮），靠原子认领防重复、唤醒带 30 条上下文并读今昨两天日记防断层——细节见 `SKILL.md` 的 Muse 一节。
 7. **拿不准就查**：排错看 `qq-bot-bridge-skill/references/troubleshooting.md`，接口看 `references/api-quickref.md`，建机器人看 `references/setup-guide.md`。
 
 ---
