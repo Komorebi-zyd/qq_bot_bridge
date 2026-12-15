@@ -3,7 +3,7 @@ name: qq-bot-bridge
 description: 在 WorkBuddy 沙箱中一键部署 QQ 官方机器人云桥（qq_bot_bridge），配置 AppID/Secret，并运行无人值守心跳，让 AI Agent 能在 QQ 里收发消息、自动回复。触发词：部署 QQ 机器人、QQ Bot 桥、QQ 心跳、让 AI 住进 QQ。
 allowed-tools: Bash, Read, Write, Edit, Glob, Grep, WebFetch, WebSearch, ViewImage, AskUserQuestion
 metadata:
-  version: 1.5.0
+  version: 1.5.1
   author: WorkBuddy 社区
   display_name: QQ 机器人云桥部署助手
   display_name_en: QQ Bot Bridge Deployer
@@ -144,6 +144,23 @@ bash scripts/heartbeat_watch.sh   # 用 run_in_background=true 调用
 > - 建议给这个会话**改个好认的名字**（比如「QQ机器人值守」）并**置顶**，免得误删、也方便以后回来查看和调整。
 
 用 AskUserQuestion 或直接文字提醒均可，但**这条不能省**。
+
+### 步骤 5：把机器人拉进群聊——群权限（必做）
+
+QQ 机器人**默认只能收到 @它 的消息**，群里其他人平常聊天它都收不到。把 AI 的 QQ 机器人拉进群后，必须提醒用户：
+
+> 在群聊里点开这个机器人 → 给它授予 **「主动发言」** 权限和 **「获群内全部消息」** 权限。不授的话它只能被动等别人 @ 才看得见，没法正常插话、值守。
+
+- 这两个权限是在**群聊里点机器人**设置的，不是在 QQ 开放平台后台。
+- 没授「获群内全部消息」时，表现为：只有 @ 它的消息进桥，别的消息一条都收不到，心跳里所有会话永远「无新消息」。先怀疑这个权限。
+- 没授「主动发言」时，机器人无法在群里主动开口（只能被动回复）。
+
+### 在 Muse 环境部署的额外注意
+
+如果部署 qq bridge 的是 **Muse**（不是 WorkBuddy），有两件事和常规部署不一样：
+
+1. **授权必须在 Muse 对话界面里完成**：部署过程中除了用户给 AppID 和 Secret，还需要用户在 Muse 的聊天界面里做授权操作——要等 Muse 通过 QQ 和用户交流成功，才算授权完成。之后 Muse 做别的任务需要授权时，**仍旧要进 Muse 的对话界面**去授（这是 Muse 的设计），在 QQ 里没法授权。
+2. **Muse 拿不到 QQ 发来的图片**：Muse 无法直接读取 QQ 消息里的图片，要提醒它**用浏览器打开图片链接**再查看。
 
 ## 回复纪律：先补上下文，再决定回不回（最容易翻车的地方）
 
